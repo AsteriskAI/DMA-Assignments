@@ -8,24 +8,33 @@ import neopixel
 import analogio
 import audiopwmio
 import audiocore
+import microcontroller
 
-MIC1_PIN, MIC2_PIN = board.A0, board.A1
-LED1_PIN, LED2_PIN = board.D5, board.A2
-AUDIO_PIN = board.D10
+MIC1_PIN, MIC2_PIN = board.A2, board.A3
+LED1_PIN, LED2_PIN = board.A0, board.A1
+AUDIO_PIN = board.D5
 
-CAL_TIME   = 3.0
-NOISE_MULT = 2.0
-MIN_CUTOFF = 2000
-STEADY_PERIOD = 0.35
+CUTOFF = 2000
+PERIOD_TOL = 0.2
+GOOD_FRAC  = 0.6
 
-PATTERN_FREQS = [175]
-MATCH_TOL    = 0.06
-MATCH_TIME   = 2.0
+STEADY_TIME = 0.6
+PITCH_TOL   = 0.12
+GAP_OK      = 0.5
+GOOD_NEED   = 2
+
+PATTERN_FREQS = [218, 231, 265]
+MATCH_TOL    = 0.25
+MATCH_TIME   = 0.6
 DETECT_TIME  = 0.6
 PATTERN_TIME = 30.0
 FADE_TIME    = 3.0
+LOOK_TIME    = 4.5
+CLEAR_FREQ   = 119
+CLEAR_TIME   = 7.0
 REST_TIME    = 3.0
-HOLD         = 0.6
+HOLD         = 0.8
+BOOT_WAIT    = 3.0
 VOLUME = 0.7
 
 BRIGHTNESS = 0.6
@@ -68,10 +77,12 @@ def analyze(b, fs, cutoff):
     if len(ups) < 3:
         return 0
     periods = [ups[j + 1] - ups[j] for j in range(len(ups) - 1)]
-    avg = sum(periods) / len(periods)
-    if max(periods) - min(periods) > avg * STEADY_PERIOD:
+    s = sorted(periods)
+    med = s[len(s) // 2]
+    good = [p for p in periods if abs(p - med) <= med * PERIOD_TOL]
+    if len(good) < len(periods) * GOOD_FRAC:
         return 0
-    f = fs / avg
+    f = fs * len(good) / sum(good)
     return f if MIN_HZ <= f <= MAX_HZ else 0
 
 L = 100
@@ -89,8 +100,37 @@ def play(f):
         out.play(audiocore.RawSample(sine, sample_rate=int(f) * L), loop=True)
     current = f
 
-def nearest(options, f):
-    return min(options, key=lambda x: abs(x - f))
+class Mic:
+    def __init__(self):
+        self.pitch = 0.0
+        self.start = 0.0
+        self.seen = -10.0
+        self.jumps = 0
+        self.good = 0
+        self.last = -10.0
+        self.hum = False
+
+def track(m, f, now):
+    if f and m.pitch:
+        r = f / m.pitch
+        if abs(r - 1) < PITCH_TOL:
+            m.pitch = m.pitch * 0.7 + f * 0.3
+            m.seen = now
+            m.jumps = 0
+            m.good += 1
+        elif abs(r - 2) < 0.2 or abs(r - 0.5) < 0.1:
+            m.seen = now
+        else:
+            m.jumps += 1
+            if m.jumps >= 2:
+                m.pitch, m.start, m.seen, m.jumps, m.good = f, now, now, 0, 0
+    elif f:
+        m.pitch, m.start, m.seen, m.jumps, m.good = f, now, now, 0, 0
+    if m.pitch and now - m.seen > GAP_OK:
+        m.pitch = 0.0
+    m.hum = m.pitch > 0 and now - m.start >= STEADY_TIME and m.good >= GOOD_NEED
+    if m.hum:
+        m.last = now
 
 try:
     ext = digitalio.DigitalInOut(board.EXTERNAL_POWER)
@@ -131,28 +171,32 @@ def update_leds(state, t, progress, lock_left, a1, a2):
     elif state == "locked":
         k = min(1.0, lock_left / FADE_TIME) * (0.85 + 0.15 * math.sin(t * 1.5))
         show(scale(PURPLE, k), scale(PURPLE, k))
+    elif state == "look":
+        show(scale(PURPLE, 0.15), scale(PURPLE, 0.15))
+    elif state == "clear":
+        show(scale(WARM, random.uniform(0.2, 0.9)),
+             scale(WARM, random.uniform(0.2, 0.9)))
     else:
         show(scale(WARM, 0.04), scale(WARM, 0.04))
 
-print("Calibrating - stay quiet for", CAL_TIME, "s")
-show((40, 40, 40), (40, 40, 40))
-loud1 = loud2 = 0
-t0 = time.monotonic()
-while time.monotonic() - t0 < CAL_TIME:
-    capture()
-    loud1 = max(loud1, p2p(b1))
-    loud2 = max(loud2, p2p(b2))
-cut1 = max(MIN_CUTOFF, loud1 * NOISE_MULT)
-cut2 = max(MIN_CUTOFF, loud2 * NOISE_MULT)
-print("Background: mic1 {}, mic2 {}".format(loud1, loud2))
-print("Cut-off:    mic1 {:.0f}, mic2 {:.0f}".format(cut1, cut2))
+cut1 = cut2 = CUTOFF
 
+try:
+    print("Reset reason:", microcontroller.cpu.reset_reason)
+except Exception:
+    pass
+print("Boot wait", BOOT_WAIT, "s")
+t0 = time.monotonic()
+while time.monotonic() - t0 < BOOT_WAIT:
+    capture()
+    show((30, 30, 30), (30, 30, 30))
+
+m1, m2 = Mic(), Mic()
 state = "idle"
-last1 = last2 = -10.0
-p1 = p2 = 0.0
 both_start = None
 progress = 0.0
-lock_start = rest_start = 0.0
+next_pat = 0
+lock_start = rest_start = look_start = clear_start = 0.0
 prev = time.monotonic()
 print("Ready")
 
@@ -164,39 +208,49 @@ while True:
     dt = now - prev
     prev = now
 
-    if f1:
-        last1, p1 = now, f1
-    if f2:
-        last2, p2 = now, f2
-    active1 = now - last1 < HOLD
-    active2 = now - last2 < HOLD
+    track(m1, f1, now)
+    track(m2, f2, now)
+    p1, p2 = m1.pitch, m2.pitch
+    active1 = now - m1.last < HOLD
+    active2 = now - m2.last < HOLD
     lock_left = 0
 
     if state == "locked":
         lock_left = PATTERN_TIME - (now - lock_start)
         if lock_left <= 0:
             play(0)
+            state, look_start = "look", now
+
+    elif state == "look":
+        if now - look_start >= LOOK_TIME:
+            play(CLEAR_FREQ)
+            state, clear_start = "clear", now
+
+    elif state == "clear":
+        if now - clear_start >= CLEAR_TIME:
+            play(0)
             state, rest_start = "rest", now
 
     elif state == "rest":
         if now - rest_start >= REST_TIME:
             state, progress, both_start = "idle", 0.0, None
-            last1 = last2 = -10.0
+            m1, m2 = Mic(), Mic()
 
     elif active1 and active2:
         if both_start is None:
             both_start = now
-        matched = abs(p1 - p2) / max(p1, p2) < MATCH_TOL
-        if matched:
+        matched = p1 > 0 and p2 > 0 and abs(p1 - p2) / max(p1, p2) < MATCH_TOL
+        if matched and m1.hum and m2.hum:
             progress += dt / MATCH_TIME
-        else:
-            progress = max(0.0, progress - dt / MATCH_TIME)
+        elif p1 > 0 and p2 > 0 and not matched:
+            progress = max(0.0, progress - 2 * dt / MATCH_TIME)
 
         if progress >= 1.0:
             lock_start = now
             lock_left = PATTERN_TIME
             state = "locked"
-            play(nearest(PATTERN_FREQS, (p1 + p2) / 2))
+            play(PATTERN_FREQS[next_pat])
+            next_pat = (next_pat + 1) % len(PATTERN_FREQS)
         else:
             if now - both_start < DETECT_TIME:
                 state = "detect"
@@ -216,5 +270,5 @@ while True:
         play(0)
 
     update_leds(state, now, progress, lock_left, active1, active2)
-    print("{:8} M1 {:6.1f} | M2 {:6.1f} | prog {:4.2f} | {} Hz | fs {:.0f}".format(
-        state, f1, f2, progress, current, fs))
+    print("{:8} M1 {:6.1f} raw {:6.1f} lvl {:5} | M2 {:6.1f} raw {:6.1f} lvl {:5} | prog {:4.2f} | {} Hz | fs {:.0f}".format(
+        state, p1 if active1 else 0, f1, p2p(b1), p2 if active2 else 0, f2, p2p(b2), progress, current, fs))
